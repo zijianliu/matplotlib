@@ -159,6 +159,91 @@ def _draw_list_compositing_images(
         flush_images()
 
 
+def _check_and_downsample_large_data(data, transform):
+    """
+    Check if data exceeds AGG's coordinate limits and downsample if necessary.
+
+    AGG can only handle coordinates smaller than 24-bit signed integers.
+    This function checks the data size and downsamples if necessary,
+    adjusting the transform accordingly.
+
+    Parameters
+    ----------
+    data : ndarray
+        The input image data.
+    transform : Affine2D
+        The current transform.
+
+    Returns
+    -------
+    data : ndarray
+        The possibly downsampled data.
+    transform : Affine2D
+        The adjusted transform.
+    """
+    msg = ('Data with more than {n} cannot be accurately displayed. '
+           'Downsampling to less than {n} before displaying. '
+           'To remove this warning, manually downsample your data.')
+
+    if data.shape[1] > 2**23:
+        warnings.warn(msg.format(n='2**23 columns'))
+        step = int(np.ceil(data.shape[1] / 2**23))
+        data = data[:, ::step]
+        transform = Affine2D().scale(step, 1) + transform
+
+    if data.shape[0] > 2**24:
+        warnings.warn(msg.format(n='2**24 rows'))
+        step = int(np.ceil(data.shape[0] / 2**24))
+        data = data[::step, :]
+        transform = Affine2D().scale(1, step) + transform
+
+    return data, transform
+
+
+def _resolve_interpolation(image_obj, data_shape, transform):
+    """
+    Resolve 'auto' or 'antialiased' interpolation to concrete method.
+
+    Determines whether to use nearest neighbor or hanning interpolation
+    based on the scaling factor between data and display pixels.
+
+    Parameters
+    ----------
+    image_obj : _ImageBase
+        The image object with interpolation settings.
+    data_shape : tuple
+        The shape of the data (height, width).
+    transform : Affine2D
+        The transform from data to display coordinates.
+
+    Returns
+    -------
+    str
+        The resolved interpolation method ('nearest' or 'hanning').
+    """
+    interpolation = image_obj.get_interpolation()
+
+    if interpolation not in ['antialiased', 'auto']:
+        return interpolation
+
+    # Don't antialias if upsampling by an integer number or
+    # if zooming in more than a factor of 3
+    pos = np.array([[0, 0], [data_shape[1], data_shape[0]]])
+    disp = transform.transform(pos)
+    dispx = np.abs(np.diff(disp[:, 0]))
+    dispy = np.abs(np.diff(disp[:, 1]))
+
+    if ((dispx > 3 * data_shape[1] or
+            dispx == data_shape[1] or
+            dispx == 2 * data_shape[1]) and
+        (dispy > 3 * data_shape[0] or
+            dispy == data_shape[0] or
+            dispy == 2 * data_shape[0])):
+        return 'nearest'
+    else:
+        return 'hanning'
+
+
 def _resample(
         image_obj, data, out_shape, transform, *, resample=None, alpha=1):
     """
@@ -167,42 +252,8 @@ def _resample(
     allocating the output array and fetching the relevant properties from the
     Image object *image_obj*.
     """
-    # AGG can only handle coordinates smaller than 24-bit signed integers,
-    # so raise errors if the input data is larger than _image.resample can
-    # handle.
-    msg = ('Data with more than {n} cannot be accurately displayed. '
-           'Downsampling to less than {n} before displaying. '
-           'To remove this warning, manually downsample your data.')
-    if data.shape[1] > 2**23:
-        warnings.warn(msg.format(n='2**23 columns'))
-        step = int(np.ceil(data.shape[1] / 2**23))
-        data = data[:, ::step]
-        transform = Affine2D().scale(step, 1) + transform
-    if data.shape[0] > 2**24:
-        warnings.warn(msg.format(n='2**24 rows'))
-        step = int(np.ceil(data.shape[0] / 2**24))
-        data = data[::step, :]
-        transform = Affine2D().scale(1, step) + transform
-    # decide if we need to apply anti-aliasing if the data is upsampled:
-    # compare the number of displayed pixels to the number of
-    # the data pixels.
-    interpolation = image_obj.get_interpolation()
-    if interpolation in ['antialiased', 'auto']:
-        # don't antialias if upsampling by an integer number or
-        # if zooming in more than a factor of 3
-        pos = np.array([[0, 0], [data.shape[1], data.shape[0]]])
-        disp = transform.transform(pos)
-        dispx = np.abs(np.diff(disp[:, 0]))
-        dispy = np.abs(np.diff(disp[:, 1]))
-        if ((dispx > 3 * data.shape[1] or
-                dispx == data.shape[1] or
-                dispx == 2 * data.shape[1]) and
-            (dispy > 3 * data.shape[0] or
-                dispy == data.shape[0] or
-                dispy == 2 * data.shape[0])):
-            interpolation = 'nearest'
-        else:
-            interpolation = 'hanning'
+    data, transform = _check_and_downsample_large_data(data, transform)
+    interpolation = _resolve_interpolation(image_obj, data.shape, transform)
     out = np.zeros(out_shape + data.shape[2:], data.dtype)  # 2D->2D, 3D->3D.
     if resample is None:
         resample = image_obj.get_resample()
@@ -347,6 +398,235 @@ class _ImageBase(mcolorizer.ColorizingArtist):
         self._imcache = None
         super().changed()
 
+    def _compute_magnified_bbox(self, out_bbox, clip_bbox, magnification,
+                                 unsampled, round_to_pixel_border):
+        """
+        Compute the magnified bounding box after clipping.
+
+        Parameters
+        ----------
+        out_bbox : Bbox
+            The output bounding box in pixel space.
+        clip_bbox : Bbox
+            The clipping bounding box.
+        magnification : float
+            The magnification factor.
+        unsampled : bool
+            Whether the image is unsampled.
+        round_to_pixel_border : bool
+            Whether to round to pixel borders.
+
+        Returns
+        -------
+        magnified_bbox : Bbox or None
+            The magnified bounding box, or None if empty.
+        """
+        clipped_bbox = Bbox.intersection(out_bbox, clip_bbox)
+
+        if clipped_bbox is None:
+            return None
+
+        magnified_extents = clipped_bbox.extents * magnification
+
+        if (not unsampled) and round_to_pixel_border:
+            # Round to the nearest output pixel
+            # Add a tiny fudge amount to account for numerical precision loss
+            # on the two sides away from the Agg anchor point (x0, y1)
+            x0 = np.floor(magnified_extents[0] + 0.5)  # round half up
+            y0 = np.ceil(magnified_extents[1] - 0.5 - 1e-8)  # round half down
+            x1 = np.floor(magnified_extents[2] + 0.5 + 1e-8)  # round half up
+            y1 = np.ceil(magnified_extents[3] - 0.5)  # round half down
+            magnified_bbox = Bbox.from_extents([x0, y0, x1, y1])
+        else:
+            magnified_bbox = Bbox.from_extents(magnified_extents)
+
+        if magnified_bbox.width == 0 or magnified_bbox.height == 0:
+            return None
+
+        return magnified_bbox
+
+    def _compute_image_transform(self, A, in_bbox, magnification, magnified_bbox):
+        """
+        Compute the transform from image coordinates to output pixel coordinates.
+
+        Parameters
+        ----------
+        A : ndarray
+            The image array.
+        in_bbox : Bbox
+            The input bounding box in data space.
+        magnification : float
+            The magnification factor.
+        magnified_bbox : Bbox
+            The magnified output bounding box.
+
+        Returns
+        -------
+        t0 : Transform
+            The base transform from image to data space.
+        t : Affine2D
+            The full transform from image to magnified pixel space.
+        """
+        if self.origin == 'upper':
+            # Flip the input image using a transform.  This avoids the
+            # problem with flipping the array, which results in a copy
+            # when it is converted to contiguous in the C wrapper
+            t0 = Affine2D().translate(0, -A.shape[0]).scale(1, -1)
+        else:
+            t0 = IdentityTransform()
+
+        t0 += (
+            Affine2D()
+            .scale(
+                in_bbox.width / A.shape[1],
+                in_bbox.height / A.shape[0])
+            .translate(in_bbox.x0, in_bbox.y0)
+            + self.get_transform())
+
+        t = (t0
+             + (Affine2D()
+                .scale(magnification)
+                .translate(-magnified_bbox.x0, -magnified_bbox.y0)))
+
+        return t0, t
+
+    def _resolve_interpolation_stage(self, A_shape, transform):
+        """
+        Resolve 'auto' interpolation stage to 'data' or 'rgba'.
+
+        Parameters
+        ----------
+        A_shape : tuple
+            The shape of the image array (height, width).
+        transform : Affine2D
+            The transform from image to display coordinates.
+
+        Returns
+        -------
+        str
+            'data' or 'rgba' interpolation stage.
+        """
+        interpolation_stage = self._interpolation_stage
+
+        if interpolation_stage not in ['antialiased', 'auto']:
+            return interpolation_stage
+
+        pos = np.array([[0, 0], [A_shape[1], A_shape[0]]])
+        disp = transform.transform(pos)
+        dispx = np.abs(np.diff(disp[:, 0])) / A_shape[1]
+        dispy = np.abs(np.diff(disp[:, 1])) / A_shape[0]
+
+        if (dispx < 3) or (dispy < 3):
+            return 'rgba'
+        else:
+            return 'data'
+
+    def _resample_2d_data(self, A, out_shape, transform):
+        """
+        Resample 2D (grayscale) image data to the target shape.
+
+        Parameters
+        ----------
+        A : ndarray
+            The 2D image array.
+        out_shape : tuple
+            The target output shape (height, width).
+        transform : Affine2D
+            The transform from image to output coordinates.
+
+        Returns
+        -------
+        A_resampled : ndarray
+            The resampled array.
+        out_alpha : ndarray
+            The alpha mask for the output.
+        out_mask : ndarray
+            The mask for invalid pixels.
+        """
+        # Determine the appropriate dtype for resampling
+        if A.dtype.kind == 'f':  # Float dtype: scale to same dtype.
+            scaled_dtype = np.dtype("f8" if A.dtype.itemsize > 4 else "f4")
+            if scaled_dtype.itemsize < A.dtype.itemsize:
+                _api.warn_external(f"Casting input data from {A.dtype}"
+                                   f" to {scaled_dtype} for imshow.")
+        else:  # Int dtype, likely.
+            # Scale to appropriately sized float: use float32 if the
+            # dynamic range is small, to limit the memory footprint.
+            da = A.max().astype("f8") - A.min().astype("f8")
+            scaled_dtype = "f8" if da > 1e8 else "f4"
+
+        # Resample the input data to the correct resolution and shape
+        A_resampled = _resample(self, A.astype(scaled_dtype), out_shape, transform)
+
+        # If using NoNorm, cast back to the original datatype
+        if isinstance(self.norm, mcolors.NoNorm):
+            A_resampled = A_resampled.astype(A.dtype)
+
+        # Compute out_mask and out_alpha
+        mask = (np.where(A.mask, np.float32(np.nan), np.float32(1))
+                if A.mask.shape == A.shape  # nontrivial mask
+                else np.ones_like(A, np.float32))
+        out_alpha = _resample(self, mask, out_shape, transform, resample=True)
+        del mask
+        out_mask = np.isnan(out_alpha)
+        out_alpha[out_mask] = 1
+
+        # Apply the pixel-by-pixel alpha values if present
+        alpha = self.get_alpha()
+        if alpha is not None and np.ndim(alpha) > 0:
+            out_alpha *= _resample(self, alpha, out_shape, transform, resample=True)
+
+        return A_resampled, out_alpha, out_mask
+
+    def _prepare_rgba_data(self, A, float_rgba_in):
+        """
+        Prepare RGBA data for resampling.
+
+        Parameters
+        ----------
+        A : ndarray
+            The RGBA image array (may be modified in place if not float_rgba_in).
+        float_rgba_in : bool
+            Whether the input was originally float RGBA.
+
+        Returns
+        -------
+        A : ndarray
+            The prepared RGBA array in premultiplied alpha space.
+        post_apply_alpha : bool
+            Whether to apply scalar alpha after resampling.
+        alpha : scalar or None
+            The scalar alpha value if applicable.
+        """
+        if A.dtype == np.uint8:
+            # uint8 is too imprecise for premultiplied alpha roundtrips.
+            A = np.divide(A, 0xff, dtype=np.float32)
+
+        alpha = self.get_alpha()
+        post_apply_alpha = False
+
+        if alpha is None:  # alpha parameter not specified
+            if A.shape[2] == 3:  # image has no alpha channel
+                A = np.dstack([A, np.ones(A.shape[:2])])
+        elif np.ndim(alpha) > 0:  # Array alpha
+            if A.shape[2] == 3:  # RGB: use array alpha directly
+                A = np.dstack([A, alpha])
+            else:  # RGBA: multiply existing alpha by array alpha
+                A = np.dstack([A[..., :3], A[..., 3] * alpha])
+        else:  # Scalar alpha
+            if A.shape[2] == 3:  # broadcast scalar alpha
+                A = np.dstack([A, np.full(A.shape[:2], alpha, np.float32)])
+            else:  # or apply scalar alpha to existing alpha channel
+                post_apply_alpha = True
+
+        # Resample in premultiplied alpha space
+        if float_rgba_in and np.ndim(alpha) == 0 and np.any(A[..., 3] < 1):
+            A = A.copy()
+
+        A[..., :3] *= A[..., 3:]
+
+        return A, post_apply_alpha, alpha
+
     def _make_image(self, A, in_bbox, out_bbox, clip_bbox, magnification=1.0,
                     unsampled=False, round_to_pixel_border=True):
         """
@@ -401,49 +681,15 @@ class _ImageBase(mcolorizer.ColorizingArtist):
                                "Your Artist's draw method must filter before "
                                "this method is called.")
 
-        clipped_bbox = Bbox.intersection(out_bbox, clip_bbox)
+        # Compute the magnified bounding box
+        magnified_bbox = self._compute_magnified_bbox(
+            out_bbox, clip_bbox, magnification, unsampled, round_to_pixel_border)
 
-        if clipped_bbox is None:
+        if magnified_bbox is None:
             return None, 0, 0, None
 
-        # Define the magnified bbox after clipping
-        magnified_extents = clipped_bbox.extents * magnification
-        if ((not unsampled) and round_to_pixel_border):
-            # Round to the nearest output pixel
-            # Add a tiny fudge amount to account for numerical precision loss
-            # on the two sides away from the Agg anchor point (x0, y1)
-            x0 = np.floor(magnified_extents[0] + 0.5)  # round half up
-            y0 = np.ceil(magnified_extents[1] - 0.5 - 1e-8)  # round half down
-            x1 = np.floor(magnified_extents[2] + 0.5 + 1e-8)  # round half up
-            y1 = np.ceil(magnified_extents[3] - 0.5)  # round half down
-            magnified_bbox = Bbox.from_extents([x0, y0, x1, y1])
-        else:
-            magnified_bbox = Bbox.from_extents(magnified_extents)
-
-        if magnified_bbox.width == 0 or magnified_bbox.height == 0:
-            return None, 0, 0, None
-
-        if self.origin == 'upper':
-            # Flip the input image using a transform.  This avoids the
-            # problem with flipping the array, which results in a copy
-            # when it is converted to contiguous in the C wrapper
-            t0 = Affine2D().translate(0, -A.shape[0]).scale(1, -1)
-        else:
-            t0 = IdentityTransform()
-
-        t0 += (
-            Affine2D()
-            .scale(
-                in_bbox.width / A.shape[1],
-                in_bbox.height / A.shape[0])
-            .translate(in_bbox.x0, in_bbox.y0)
-            + self.get_transform())
-
-        t = (t0
-             + (Affine2D()
-                .scale(magnification)
-                .translate(-magnified_bbox.x0, -magnified_bbox.y0)))
-
+        # Compute the transforms
+        t0, t = self._compute_image_transform(A, in_bbox, magnification, magnified_bbox)
         out_shape = (int(magnified_bbox.height), int(magnified_bbox.width))
 
         if not unsampled:
@@ -452,96 +698,28 @@ class _ImageBase(mcolorizer.ColorizingArtist):
 
             float_rgba_in = A.ndim == 3 and A.shape[-1] == 4 and A.dtype.kind == 'f'
 
-            # if antialiased, this needs to change as window sizes
-            # change:
-            interpolation_stage = self._interpolation_stage
-            if interpolation_stage in ['antialiased', 'auto']:
-                pos = np.array([[0, 0], [A.shape[1], A.shape[0]]])
-                disp = t.transform(pos)
-                dispx = np.abs(np.diff(disp[:, 0])) / A.shape[1]
-                dispy = np.abs(np.diff(disp[:, 1])) / A.shape[0]
-                if (dispx < 3) or (dispy < 3):
-                    interpolation_stage = 'rgba'
-                else:
-                    interpolation_stage = 'data'
+            # Resolve interpolation stage
+            interpolation_stage = self._resolve_interpolation_stage(A.shape, t)
 
             if A.ndim == 2 and interpolation_stage == 'data':
-                # if we are a 2D array, then we are running through the
-                # norm + colormap transformation.  However, in general the
-                # input data is not going to match the size on the screen so we
-                # have to resample to the correct number of pixels
-
-                if A.dtype.kind == 'f':  # Float dtype: scale to same dtype.
-                    scaled_dtype = np.dtype("f8" if A.dtype.itemsize > 4 else "f4")
-                    if scaled_dtype.itemsize < A.dtype.itemsize:
-                        _api.warn_external(f"Casting input data from {A.dtype}"
-                                           f" to {scaled_dtype} for imshow.")
-                else:  # Int dtype, likely.
-                    # TODO slice input array first
-                    # Scale to appropriately sized float: use float32 if the
-                    # dynamic range is small, to limit the memory footprint.
-                    da = A.max().astype("f8") - A.min().astype("f8")
-                    scaled_dtype = "f8" if da > 1e8 else "f4"
-
-                # resample the input data to the correct resolution and shape
-                A_resampled = _resample(self, A.astype(scaled_dtype), out_shape, t)
-
-                # if using NoNorm, cast back to the original datatype
-                if isinstance(self.norm, mcolors.NoNorm):
-                    A_resampled = A_resampled.astype(A.dtype)
-
-                # Compute out_mask (what screen pixels include "bad" data
-                # pixels) and out_alpha (to what extent screen pixels are
-                # covered by data pixels: 0 outside the data extent, 1 inside
-                # (even for bad data), and intermediate values at the edges).
-                mask = (np.where(A.mask, np.float32(np.nan), np.float32(1))
-                        if A.mask.shape == A.shape  # nontrivial mask
-                        else np.ones_like(A, np.float32))
-                # we always have to interpolate the mask to account for
-                # non-affine transformations
-                out_alpha = _resample(self, mask, out_shape, t, resample=True)
-                del mask  # Make sure we don't use mask anymore!
-                out_mask = np.isnan(out_alpha)
-                out_alpha[out_mask] = 1
-                # Apply the pixel-by-pixel alpha values if present
-                alpha = self.get_alpha()
-                if alpha is not None and np.ndim(alpha) > 0:
-                    out_alpha *= _resample(self, alpha, out_shape, t, resample=True)
-                # mask and run through the norm
+                # Resample 2D data and compute masks
+                A_resampled, out_alpha, out_mask = self._resample_2d_data(
+                    A, out_shape, t)
+                # Apply normalization
                 resampled_masked = np.ma.masked_array(A_resampled, out_mask)
                 res = self.norm(resampled_masked)
             else:
                 if A.ndim == 2:  # interpolation_stage = 'rgba'
                     self.norm.autoscale_None(A)
                     A = self.to_rgba(A)
-                if A.dtype == np.uint8:
-                    # uint8 is too imprecise for premultiplied alpha roundtrips.
-                    A = np.divide(A, 0xff, dtype=np.float32)
-                alpha = self.get_alpha()
-                post_apply_alpha = False
-                if alpha is None:  # alpha parameter not specified
-                    if A.shape[2] == 3:  # image has no alpha channel
-                        A = np.dstack([A, np.ones(A.shape[:2])])
-                elif np.ndim(alpha) > 0:  # Array alpha
-                    if A.shape[2] == 3:  # RGB: use array alpha directly
-                        A = np.dstack([A, alpha])
-                    else:  # RGBA: multiply existing alpha by array alpha
-                        A = np.dstack([A[..., :3], A[..., 3] * alpha])
-                else:  # Scalar alpha
-                    if A.shape[2] == 3:  # broadcast scalar alpha
-                        A = np.dstack([A, np.full(A.shape[:2], alpha, np.float32)])
-                    else:  # or apply scalar alpha to existing alpha channel
-                        post_apply_alpha = True
-                # Resample in premultiplied alpha space.  (TODO: Consider
-                # implementing premultiplied-space resampling in
-                # span_image_resample_rgba_affine::generate?)
-                if float_rgba_in and np.ndim(alpha) == 0 and np.any(A[..., 3] < 1):
-                    # Do not modify original RGBA input
-                    A = A.copy()
-                A[..., :3] *= A[..., 3:]
+
+                # Prepare RGBA data for resampling
+                A, post_apply_alpha, alpha = self._prepare_rgba_data(A, float_rgba_in)
+
+                # Resample and un-premultiply alpha
                 res = _resample(self, A, out_shape, t)
                 np.divide(res[..., :3], res[..., 3:], out=res[..., :3],
-                            where=res[..., 3:] != 0)
+                          where=res[..., 3:] != 0)
                 if post_apply_alpha:
                     res[..., 3] *= alpha
 
