@@ -359,8 +359,312 @@ class Legend(Artist):
     codes = {'best': 0, **AnchoredOffsetbox.codes}
     zorder = 5
 
+    # Mapping of labelcolor modes to color getter methods
+    _color_getters = {
+        'linecolor':       ['get_markerfacecolor',
+                            'get_facecolor',
+                            'get_markeredgecolor',
+                            'get_edgecolor',
+                            'get_color'],
+        'markerfacecolor': ['get_markerfacecolor', 'get_facecolor'],
+        'mfc':             ['get_markerfacecolor', 'get_facecolor'],
+        'markeredgecolor': ['get_markeredgecolor', 'get_edgecolor'],
+        'mec':             ['get_markeredgecolor', 'get_edgecolor'],
+    }
+
     def __str__(self):
         return "Legend"
+
+    @staticmethod
+    def _get_value_or_rc(value, rcparam):
+        """Helper to return value if not None, else value from rcParams."""
+        return mpl._val_or_rc(value, rcparam)
+
+    def _init_config(self, loc=None, numpoints=None, markerscale=None,
+                     scatterpoints=None, borderpad=None, labelspacing=None,
+                     handlelength=None, handleheight=None, handletextpad=None,
+                     borderaxespad=None, columnspacing=None, shadow=None):
+        """Initialize configuration parameters from explicit values or rcParams."""
+        self.numpoints = self._get_value_or_rc(numpoints, 'legend.numpoints')
+        self.markerscale = self._get_value_or_rc(markerscale, 'legend.markerscale')
+        self.scatterpoints = self._get_value_or_rc(scatterpoints, 'legend.scatterpoints')
+        self.borderpad = self._get_value_or_rc(borderpad, 'legend.borderpad')
+        self.labelspacing = self._get_value_or_rc(labelspacing, 'legend.labelspacing')
+        self.handlelength = self._get_value_or_rc(handlelength, 'legend.handlelength')
+        self.handleheight = self._get_value_or_rc(handleheight, 'legend.handleheight')
+        self.handletextpad = self._get_value_or_rc(handletextpad, 'legend.handletextpad')
+        self.borderaxespad = self._get_value_or_rc(borderaxespad, 'legend.borderaxespad')
+        self.columnspacing = self._get_value_or_rc(columnspacing, 'legend.columnspacing')
+        self.shadow = self._get_value_or_rc(shadow, 'legend.shadow')
+
+    def _init_font_properties(self, prop, fontsize):
+        """Initialize font properties from the given prop and fontsize."""
+        if prop is None:
+            self.prop = FontProperties(size=self._get_value_or_rc(fontsize, "legend.fontsize"))
+        else:
+            self.prop = FontProperties._from_any(prop)
+            if isinstance(prop, dict) and "size" not in prop:
+                self.prop.set_size(mpl.rcParams["legend.fontsize"])
+        self._fontsize = self.prop.get_size_in_points()
+
+    def _init_shadow_properties(self):
+        """Validate and initialize shadow properties."""
+        self._shadow_props = {'ox': 2, 'oy': -2}
+        if isinstance(self.shadow, dict):
+            self._shadow_props.update(self.shadow)
+            self.shadow = True
+        elif self.shadow in (0, 1, True, False):
+            self.shadow = bool(self.shadow)
+        else:
+            raise ValueError(
+                'Legend shadow must be a dict or bool, not '
+                f'{self.shadow!r} of type {type(self.shadow)}.'
+            )
+
+    def _init_scatter_y_offsets(self, scatteryoffsets):
+        """Initialize y-offsets for scatter plot handles."""
+        if scatteryoffsets is None:
+            self._scatteryoffsets = np.array([3. / 8., 4. / 8., 2.5 / 8.])
+        else:
+            self._scatteryoffsets = np.asarray(scatteryoffsets)
+        reps = self.scatterpoints // len(self._scatteryoffsets) + 1
+        self._scatteryoffsets = np.tile(self._scatteryoffsets, reps)[:self.scatterpoints]
+
+    def _init_frame_patch(self, facecolor, edgecolor, fancybox, framealpha, shadow, frameon, linewidth):
+        """Initialize the legend frame patch (FancyBboxPatch)."""
+        facecolor = self._get_value_or_rc(facecolor, "legend.facecolor")
+        if facecolor == 'inherit':
+            facecolor = mpl.rcParams["axes.facecolor"]
+
+        edgecolor = self._get_value_or_rc(edgecolor, "legend.edgecolor")
+        if edgecolor == 'inherit':
+            edgecolor = mpl.rcParams["axes.edgecolor"]
+
+        fancybox = self._get_value_or_rc(fancybox, "legend.fancybox")
+        linewidth = self._get_value_or_rc(linewidth, "legend.linewidth")
+
+        self.legendPatch = FancyBboxPatch(
+            xy=(0, 0), width=1, height=1,
+            facecolor=facecolor, edgecolor=edgecolor,
+            linewidth=linewidth,
+            alpha=(framealpha if framealpha is not None
+                   else 1 if shadow
+                   else mpl.rcParams["legend.framealpha"]),
+            boxstyle=("round,pad=0,rounding_size=0.2" if fancybox
+                      else "square,pad=0"),
+            mutation_scale=self._fontsize,
+            snap=True,
+            visible=self._get_value_or_rc(frameon, "legend.frameon")
+        )
+        self._set_artist_props(self.legendPatch)
+
+    def _init_title_font_properties(self, title_fontsize, title_fontproperties):
+        """Initialize and return font properties for the legend title."""
+        if title_fontsize is not None and title_fontproperties is not None:
+            raise ValueError(
+                "title_fontsize and title_fontproperties can't be specified "
+                "at the same time. Only use one of them."
+            )
+        title_prop_fp = FontProperties._from_any(title_fontproperties)
+        if isinstance(title_fontproperties, dict):
+            if "size" not in title_fontproperties:
+                title_fontsize = mpl.rcParams["legend.title_fontsize"]
+                title_prop_fp.set_size(title_fontsize)
+        elif title_fontsize is not None:
+            title_prop_fp.set_size(title_fontsize)
+        elif not isinstance(title_fontproperties, FontProperties):
+            title_fontsize = mpl.rcParams["legend.title_fontsize"]
+            title_prop_fp.set_size(title_fontsize)
+        return title_prop_fp
+
+    def _init_label_colors(self, labelcolor):
+        """Initialize legend label colors based on labelcolor parameter."""
+        labelcolor = self._get_value_or_rc(
+            self._get_value_or_rc(labelcolor, 'legend.labelcolor'),
+            'text.color'
+        )
+
+        if isinstance(labelcolor, str) and labelcolor in self._color_getters:
+            self._apply_handle_colors(labelcolor)
+        elif cbook._str_equal(labelcolor, 'none'):
+            for text in self.texts:
+                text.set_color(labelcolor)
+        elif np.iterable(labelcolor):
+            for text, color in zip(self.texts,
+                                   itertools.cycle(
+                                       colors.to_rgba_array(labelcolor))):
+                text.set_color(color)
+        else:
+            raise ValueError(f"Invalid labelcolor: {labelcolor!r}")
+
+    def _apply_handle_colors(self, color_mode):
+        """Apply colors based on handle properties to legend labels."""
+        getter_names = self._color_getters[color_mode]
+        for handle, text in zip(self.legend_handles, self.texts):
+            try:
+                if handle.get_array() is not None:
+                    continue
+            except AttributeError:
+                pass
+            self._try_apply_color(handle, text, getter_names)
+
+    def _try_apply_color(self, handle, text, getter_names):
+        """Try to apply color to text using the given getter names."""
+        for getter_name in getter_names:
+            try:
+                color = getattr(handle, getter_name)()
+            except AttributeError:
+                continue
+            if isinstance(color, np.ndarray):
+                if color.size == 0:
+                    continue
+                elif (color.shape[0] == 1 or np.isclose(color, color[0]).all()):
+                    text.set_color(color[0])
+                else:
+                    pass
+            elif cbook._str_lower_equal(color, 'none'):
+                continue
+            elif mpl.colors.to_rgba(color)[3] == 0:
+                continue
+            else:
+                text.set_color(color)
+            break
+
+    def _calculate_text_dimensions(self, fontsize):
+        """Calculate text dimensions (descent and height) for legend layout."""
+        descent = 0.35 * fontsize * (self.handleheight - 0.7)  # heuristic.
+        height = fontsize * self.handleheight - descent
+        return descent, height
+
+    def _create_legend_item(self, orig_handle, label, fontsize, height, descent):
+        """Create a single legend item (handlebox and textbox)."""
+        handler = self.get_legend_handler(self.get_legend_handler_map(), orig_handle)
+        if handler is None:
+            _api.warn_external(
+                "Legend does not support handles for "
+                f"{type(orig_handle).__name__} "
+                "instances.\nA proxy artist may be used "
+                "instead.\nSee: https://matplotlib.org/"
+                "stable/users/explain/axes/legend_guide.html"
+                "#controlling-the-legend-entries")
+            return None, None, None
+
+        textbox = TextArea(label, multilinebaseline=True,
+                           textprops=dict(
+                               verticalalignment='baseline',
+                               horizontalalignment='left',
+                               fontproperties=self.prop))
+        handlebox = DrawingArea(width=self.handlelength * fontsize,
+                                height=height,
+                                xdescent=0., ydescent=descent)
+
+        handle = handler.legend_artist(self, orig_handle, fontsize, handlebox)
+        return handlebox, textbox, handle
+
+    def _create_item_boxes(self, handles, labels, fontsize, markerfirst):
+        """Create handleboxes and textboxes for all legend items."""
+        text_list = []
+        handle_list = []
+        handles_and_labels = []
+
+        descent, height = self._calculate_text_dimensions(fontsize)
+
+        for orig_handle, label in zip(handles, labels):
+            handlebox, textbox, handle = self._create_legend_item(
+                orig_handle, label, fontsize, height, descent)
+            if handlebox is not None:
+                text_list.append(textbox._text)
+                handle_list.append(handle)
+                handles_and_labels.append((handlebox, textbox))
+
+        return text_list, handle_list, handles_and_labels
+
+    def _create_column_boxes(self, handles_and_labels, fontsize, markerfirst):
+        """Create column boxes from legend items."""
+        columnbox = []
+        for items_column in filter(len, np.array_split(handles_and_labels, self._ncols)):
+            itemboxes = [HPacker(pad=0,
+                                 sep=self.handletextpad * fontsize,
+                                 children=[h, t] if markerfirst else [t, h],
+                                 align="baseline")
+                         for h, t in items_column]
+            alignment = "baseline" if markerfirst else "right"
+            columnbox.append(VPacker(pad=0,
+                                     sep=self.labelspacing * fontsize,
+                                     align=alignment,
+                                     children=itemboxes))
+        return columnbox
+
+    def _assemble_legend_box(self, columnbox, fontsize):
+        """Assemble the final legend box from columns and title."""
+        mode = "expand" if self._mode == "expand" else "fixed"
+        sep = self.columnspacing * fontsize
+
+        self._legend_handle_box = HPacker(pad=0,
+                                          sep=sep, align="baseline",
+                                          mode=mode,
+                                          children=columnbox)
+        self._legend_title_box = TextArea("")
+        self._legend_box = VPacker(pad=self.borderpad * fontsize,
+                                   sep=self.labelspacing * fontsize,
+                                   align=self._alignment,
+                                   children=[self._legend_title_box,
+                                             self._legend_handle_box])
+        self._legend_box.set_figure(self.get_figure(root=False))
+        self._legend_box.axes = self.axes
+
+    def _resolve_loc_default(self, loc):
+        """Resolve the loc parameter, handling defaults and special cases."""
+        loc0 = loc
+        self._loc_used_default = loc is None
+        if loc is None:
+            loc = mpl.rcParams["legend.loc"]
+            if not self.isaxes and loc in [0, 'best']:
+                loc = 'upper right'
+        return loc, loc0
+
+    def _parse_outside_loc(self, loc):
+        """Parse 'outside' location strings and return the normalized loc."""
+        self._outside_loc = None
+        if isinstance(loc, str) and loc.split()[0] == 'outside':
+            loc = loc.split('outside ')[1]
+            self._outside_loc = loc.replace('center ', '').split()[0]
+            locs = loc.split()
+            if len(locs) > 1 and locs[0] in ('right', 'left'):
+                if locs[0] != 'center':
+                    locs = locs[::-1]
+                loc = locs[0] + ' ' + locs[1]
+        return loc
+
+    def _validate_loc(self, loc):
+        """Validate and normalize the loc parameter."""
+        type_err_message = ("loc must be string, coordinate tuple, or"
+                            f" an integer 0-10, not {loc!r}")
+
+        if isinstance(loc, str):
+            loc = _api.getitem_checked(self.codes, loc=loc)
+        elif np.iterable(loc):
+            loc = tuple(loc)
+            if len(loc) != 2 or not all(isinstance(e, numbers.Real) for e in loc):
+                raise ValueError(type_err_message)
+        elif isinstance(loc, int):
+            if loc < 0 or loc > 10:
+                raise ValueError(type_err_message)
+        else:
+            raise ValueError(type_err_message)
+        return loc
+
+    def _validate_loc_constraints(self, loc, original_loc):
+        """Validate constraints on loc based on legend type (Axes or Figure)."""
+        if self.isaxes and self._outside_loc:
+            raise ValueError(
+                f"'outside' option for loc='{original_loc}' keyword argument only "
+                "works for figure legends")
+
+        if not self.isaxes and loc == 0:
+            raise ValueError(
+                "Automatic legend placement (loc='best') not implemented for "
+                "figure legend")
 
     @_docstring.interpd
     def __init__(
@@ -438,35 +742,30 @@ class Legend(Artist):
 
         super().__init__()
 
-        if prop is None:
-            self.prop = FontProperties(size=mpl._val_or_rc(fontsize, "legend.fontsize"))
-        else:
-            self.prop = FontProperties._from_any(prop)
-            if isinstance(prop, dict) and "size" not in prop:
-                self.prop.set_size(mpl.rcParams["legend.fontsize"])
-
-        self._fontsize = self.prop.get_size_in_points()
-
+        # Initialize basic state
         self.texts = []
         self.legend_handles = []
         self._legend_title_box = None
-
-        #: A dictionary with the extra handler mappings for this Legend
-        #: instance.
         self._custom_handler_map = handler_map
 
-        self.numpoints = mpl._val_or_rc(numpoints, 'legend.numpoints')
-        self.markerscale = mpl._val_or_rc(markerscale, 'legend.markerscale')
-        self.scatterpoints = mpl._val_or_rc(scatterpoints, 'legend.scatterpoints')
-        self.borderpad = mpl._val_or_rc(borderpad, 'legend.borderpad')
-        self.labelspacing = mpl._val_or_rc(labelspacing, 'legend.labelspacing')
-        self.handlelength = mpl._val_or_rc(handlelength, 'legend.handlelength')
-        self.handleheight = mpl._val_or_rc(handleheight, 'legend.handleheight')
-        self.handletextpad = mpl._val_or_rc(handletextpad, 'legend.handletextpad')
-        self.borderaxespad = mpl._val_or_rc(borderaxespad, 'legend.borderaxespad')
-        self.columnspacing = mpl._val_or_rc(columnspacing, 'legend.columnspacing')
-        self.shadow = mpl._val_or_rc(shadow, 'legend.shadow')
+        # Initialize core configurations
+        self._init_font_properties(prop, fontsize)
+        self._init_config(
+            loc=loc,
+            numpoints=numpoints,
+            markerscale=markerscale,
+            scatterpoints=scatterpoints,
+            borderpad=borderpad,
+            labelspacing=labelspacing,
+            handlelength=handlelength,
+            handleheight=handleheight,
+            handletextpad=handletextpad,
+            borderaxespad=borderaxespad,
+            columnspacing=columnspacing,
+            shadow=shadow,
+        )
 
+        # Process handles and labels
         if reverse:
             labels = [*reversed(labels)]
             handles = [*reversed(handles)]
@@ -479,19 +778,48 @@ class Legend(Artist):
         if self.numpoints <= 0:
             raise ValueError("numpoints must be > 0; it was %d" % numpoints)
 
-        # introduce y-offset for handles of the scatter plot
-        if scatteryoffsets is None:
-            self._scatteryoffsets = np.array([3. / 8., 4. / 8., 2.5 / 8.])
-        else:
-            self._scatteryoffsets = np.asarray(scatteryoffsets)
-        reps = self.scatterpoints // len(self._scatteryoffsets) + 1
-        self._scatteryoffsets = np.tile(self._scatteryoffsets,
-                                        reps)[:self.scatterpoints]
+        # Initialize scatter plot handle offsets
+        self._init_scatter_y_offsets(scatteryoffsets)
 
-        # _legend_box is a VPacker instance that contains all
-        # legend items and will be initialized from _init_legend_box()
-        # method.
+        # Initialize parent (Axes or Figure)
+        self._init_parent(parent)
+
+        # Setup layout and positioning
+        self._mode = mode
+        self.set_bbox_to_anchor(bbox_to_anchor, bbox_transform)
+
+        # Initialize shadow properties
+        self._init_shadow_properties()
+
+        # Initialize frame patch
+        self._init_frame_patch(facecolor, edgecolor, fancybox, framealpha, shadow, frameon, linewidth)
+
+        # Validate and set alignment
+        _api.check_in_list(["center", "left", "right"], alignment=alignment)
+        self._alignment = alignment
+
+        # Initialize legend box with handles and labels
         self._legend_box = None
+        self._init_legend_box(handles, labels, markerfirst)
+
+        # Set legend location
+        self.set_loc(loc)
+
+        # Initialize title
+        title_prop_fp = self._init_title_font_properties(title_fontsize, title_fontproperties)
+        self.set_title(title, prop=title_prop_fp)
+
+        # Initialize draggable support
+        self._draggable = None
+        self.set_draggable(state=draggable)
+
+        # Initialize label colors
+        self._init_label_colors(labelcolor)
+
+    def _init_parent(self, parent):
+        """Initialize the parent (Axes or FigureBase) for this legend."""
+        from matplotlib.axes import Axes
+        from matplotlib.figure import FigureBase
 
         if isinstance(parent, Axes):
             self.isaxes = True
@@ -505,141 +833,6 @@ class Legend(Artist):
                 "Legend needs either Axes or FigureBase as parent"
             )
         self.parent = parent
-
-        self._mode = mode
-        self.set_bbox_to_anchor(bbox_to_anchor, bbox_transform)
-
-        # Figure out if self.shadow is valid
-        # If shadow was None, rcParams loads False
-        # So it shouldn't be None here
-
-        self._shadow_props = {'ox': 2, 'oy': -2}  # default location offsets
-        if isinstance(self.shadow, dict):
-            self._shadow_props.update(self.shadow)
-            self.shadow = True
-        elif self.shadow in (0, 1, True, False):
-            self.shadow = bool(self.shadow)
-        else:
-            raise ValueError(
-                'Legend shadow must be a dict or bool, not '
-                f'{self.shadow!r} of type {type(self.shadow)}.'
-            )
-
-        # We use FancyBboxPatch to draw a legend frame. The location
-        # and size of the box will be updated during the drawing time.
-
-        facecolor = mpl._val_or_rc(facecolor, "legend.facecolor")
-        if facecolor == 'inherit':
-            facecolor = mpl.rcParams["axes.facecolor"]
-
-        edgecolor = mpl._val_or_rc(edgecolor, "legend.edgecolor")
-        if edgecolor == 'inherit':
-            edgecolor = mpl.rcParams["axes.edgecolor"]
-
-        fancybox = mpl._val_or_rc(fancybox, "legend.fancybox")
-
-        linewidth = mpl._val_or_rc(linewidth, "legend.linewidth")
-
-        self.legendPatch = FancyBboxPatch(
-            xy=(0, 0), width=1, height=1,
-            facecolor=facecolor, edgecolor=edgecolor,
-            linewidth=linewidth,
-            # If shadow is used, default to alpha=1 (#8943).
-            alpha=(framealpha if framealpha is not None
-                   else 1 if shadow
-                   else mpl.rcParams["legend.framealpha"]),
-            # The width and height of the legendPatch will be set (in draw())
-            # to the length that includes the padding. Thus we set pad=0 here.
-            boxstyle=("round,pad=0,rounding_size=0.2" if fancybox
-                      else "square,pad=0"),
-            mutation_scale=self._fontsize,
-            snap=True,
-            visible=mpl._val_or_rc(frameon, "legend.frameon")
-        )
-        self._set_artist_props(self.legendPatch)
-
-        _api.check_in_list(["center", "left", "right"], alignment=alignment)
-        self._alignment = alignment
-
-        # init with null renderer
-        self._init_legend_box(handles, labels, markerfirst)
-
-        # Set legend location
-        self.set_loc(loc)
-
-        # figure out title font properties:
-        if title_fontsize is not None and title_fontproperties is not None:
-            raise ValueError(
-                "title_fontsize and title_fontproperties can't be specified "
-                "at the same time. Only use one of them. ")
-        title_prop_fp = FontProperties._from_any(title_fontproperties)
-        if isinstance(title_fontproperties, dict):
-            if "size" not in title_fontproperties:
-                title_fontsize = mpl.rcParams["legend.title_fontsize"]
-                title_prop_fp.set_size(title_fontsize)
-        elif title_fontsize is not None:
-            title_prop_fp.set_size(title_fontsize)
-        elif not isinstance(title_fontproperties, FontProperties):
-            title_fontsize = mpl.rcParams["legend.title_fontsize"]
-            title_prop_fp.set_size(title_fontsize)
-
-        self.set_title(title, prop=title_prop_fp)
-
-        self._draggable = None
-        self.set_draggable(state=draggable)
-
-        # set the text color
-
-        color_getters = {  # getter function depends on line or patch
-            'linecolor':       ['get_markerfacecolor',
-                                'get_facecolor',
-                                'get_markeredgecolor',
-                                'get_edgecolor',
-                                'get_color'],
-            'markerfacecolor': ['get_markerfacecolor', 'get_facecolor'],
-            'mfc':             ['get_markerfacecolor', 'get_facecolor'],
-            'markeredgecolor': ['get_markeredgecolor', 'get_edgecolor'],
-            'mec':             ['get_markeredgecolor', 'get_edgecolor'],
-        }
-        labelcolor = mpl._val_or_rc(mpl._val_or_rc(labelcolor, 'legend.labelcolor'),
-                                    'text.color')
-        if isinstance(labelcolor, str) and labelcolor in color_getters:
-            getter_names = color_getters[labelcolor]
-            for handle, text in zip(self.legend_handles, self.texts):
-                try:
-                    if handle.get_array() is not None:
-                        continue
-                except AttributeError:
-                    pass
-                for getter_name in getter_names:
-                    try:
-                        color = getattr(handle, getter_name)()
-                    except AttributeError:
-                        continue
-                    if isinstance(color, np.ndarray):
-                        if color.size == 0:
-                            continue
-                        elif (color.shape[0] == 1 or np.isclose(color, color[0]).all()):
-                            text.set_color(color[0])
-                        else:
-                            pass
-                    elif cbook._str_lower_equal(color, 'none'):
-                        continue
-                    elif mpl.colors.to_rgba(color)[3] == 0:
-                        continue
-                    else:
-                        text.set_color(color)
-                    break
-        elif cbook._str_equal(labelcolor, 'none'):
-            for text in self.texts:
-                text.set_color(labelcolor)
-        elif np.iterable(labelcolor):
-            for text, color in zip(self.texts,
-                                   itertools.cycle(
-                                       colors.to_rgba_array(labelcolor))):
-                text.set_color(color)
-        else:
-            raise ValueError(f"Invalid labelcolor: {labelcolor!r}")
 
     def _set_artist_props(self, a):
         """
@@ -662,58 +855,19 @@ class Legend(Artist):
         ----------
         %(_legend_kw_set_loc_doc)s
         """
-        loc0 = loc
-        self._loc_used_default = loc is None
-        if loc is None:
-            loc = mpl.rcParams["legend.loc"]
-            if not self.isaxes and loc in [0, 'best']:
-                loc = 'upper right'
+        # Resolve default location
+        loc, original_loc = self._resolve_loc_default(loc)
 
-        type_err_message = ("loc must be string, coordinate tuple, or"
-                            f" an integer 0-10, not {loc!r}")
+        # Parse 'outside' location modifier
+        loc = self._parse_outside_loc(loc)
 
-        # handle outside legends:
-        self._outside_loc = None
-        if isinstance(loc, str):
-            if loc.split()[0] == 'outside':
-                # strip outside:
-                loc = loc.split('outside ')[1]
-                # strip "center" at the beginning
-                self._outside_loc = loc.replace('center ', '')
-                # strip first
-                self._outside_loc = self._outside_loc.split()[0]
-                locs = loc.split()
-                if len(locs) > 1 and locs[0] in ('right', 'left'):
-                    # locs doesn't accept "left upper", etc, so swap
-                    if locs[0] != 'center':
-                        locs = locs[::-1]
-                    loc = locs[0] + ' ' + locs[1]
-            # check that loc is in acceptable strings
-            loc = _api.getitem_checked(self.codes, loc=loc)
-        elif np.iterable(loc):
-            # coerce iterable into tuple
-            loc = tuple(loc)
-            # validate the tuple represents Real coordinates
-            if len(loc) != 2 or not all(isinstance(e, numbers.Real) for e in loc):
-                raise ValueError(type_err_message)
-        elif isinstance(loc, int):
-            # validate the integer represents a string numeric value
-            if loc < 0 or loc > 10:
-                raise ValueError(type_err_message)
-        else:
-            # all other cases are invalid values of loc
-            raise ValueError(type_err_message)
+        # Validate the loc parameter
+        loc = self._validate_loc(loc)
 
-        if self.isaxes and self._outside_loc:
-            raise ValueError(
-                f"'outside' option for loc='{loc0}' keyword argument only "
-                "works for figure legends")
+        # Validate constraints based on legend type
+        self._validate_loc_constraints(loc, original_loc)
 
-        if not self.isaxes and loc == 0:
-            raise ValueError(
-                "Automatic legend placement (loc='best') not implemented for "
-                "figure legend")
-
+        # Update the location
         tmp = self._loc_used_default
         self._set_loc(loc)
         self._loc_used_default = tmp  # ignore changes done by _set_loc
@@ -864,96 +1018,20 @@ class Legend(Artist):
         texts. Once packed, their location is calculated during the
         drawing time.
         """
-
         fontsize = self._fontsize
 
-        # legend_box is a HPacker, horizontally packed with columns.
-        # Each column is a VPacker, vertically packed with legend items.
-        # Each legend item is a HPacker packed with:
-        # - handlebox: a DrawingArea which contains the legend handle.
-        # - labelbox: a TextArea which contains the legend text.
+        # Create individual legend items (handleboxes and textboxes)
+        text_list, handle_list, handles_and_labels = self._create_item_boxes(
+            handles, labels, fontsize, markerfirst)
 
-        text_list = []  # the list of text instances
-        handle_list = []  # the list of handle instances
-        handles_and_labels = []
+        # Organize items into columns
+        columnbox = self._create_column_boxes(
+            handles_and_labels, fontsize, markerfirst)
 
-        # The approximate height and descent of text. These values are
-        # only used for plotting the legend handle.
-        descent = 0.35 * fontsize * (self.handleheight - 0.7)  # heuristic.
-        height = fontsize * self.handleheight - descent
-        # each handle needs to be drawn inside a box of (x, y, w, h) =
-        # (0, -descent, width, height).  And their coordinates should
-        # be given in the display coordinates.
+        # Assemble everything into the final legend box
+        self._assemble_legend_box(columnbox, fontsize)
 
-        # The transformation of each handle will be automatically set
-        # to self.get_transform(). If the artist does not use its
-        # default transform (e.g., Collections), you need to
-        # manually set their transform to the self.get_transform().
-        legend_handler_map = self.get_legend_handler_map()
-
-        for orig_handle, label in zip(handles, labels):
-            handler = self.get_legend_handler(legend_handler_map, orig_handle)
-            if handler is None:
-                _api.warn_external(
-                             "Legend does not support handles for "
-                             f"{type(orig_handle).__name__} "
-                             "instances.\nA proxy artist may be used "
-                             "instead.\nSee: https://matplotlib.org/"
-                             "stable/users/explain/axes/legend_guide.html"
-                             "#controlling-the-legend-entries")
-                # No handle for this artist, so we just defer to None.
-                handle_list.append(None)
-            else:
-                textbox = TextArea(label, multilinebaseline=True,
-                                   textprops=dict(
-                                       verticalalignment='baseline',
-                                       horizontalalignment='left',
-                                       fontproperties=self.prop))
-                handlebox = DrawingArea(width=self.handlelength * fontsize,
-                                        height=height,
-                                        xdescent=0., ydescent=descent)
-
-                text_list.append(textbox._text)
-                # Create the artist for the legend which represents the
-                # original artist/handle.
-                handle_list.append(handler.legend_artist(self, orig_handle,
-                                                         fontsize, handlebox))
-                handles_and_labels.append((handlebox, textbox))
-
-        columnbox = []
-        # array_split splits n handles_and_labels into ncols columns, with the
-        # first n%ncols columns having an extra entry.  filter(len, ...)
-        # handles the case where n < ncols: the last ncols-n columns are empty
-        # and get filtered out.
-        for handles_and_labels_column in filter(
-                len, np.array_split(handles_and_labels, self._ncols)):
-            # pack handlebox and labelbox into itembox
-            itemboxes = [HPacker(pad=0,
-                                 sep=self.handletextpad * fontsize,
-                                 children=[h, t] if markerfirst else [t, h],
-                                 align="baseline")
-                         for h, t in handles_and_labels_column]
-            # pack columnbox
-            alignment = "baseline" if markerfirst else "right"
-            columnbox.append(VPacker(pad=0,
-                                     sep=self.labelspacing * fontsize,
-                                     align=alignment,
-                                     children=itemboxes))
-
-        mode = "expand" if self._mode == "expand" else "fixed"
-        sep = self.columnspacing * fontsize
-        self._legend_handle_box = HPacker(pad=0,
-                                          sep=sep, align="baseline",
-                                          mode=mode,
-                                          children=columnbox)
-        self._legend_title_box = TextArea("")
-        self._legend_box = VPacker(pad=self.borderpad * fontsize,
-                                   sep=self.labelspacing * fontsize,
-                                   align=self._alignment,
-                                   children=[self._legend_title_box,
-                                             self._legend_handle_box])
-        self._legend_box.set_figure(self.get_figure(root=False))
-        self._legend_box.axes = self.axes
+        # Store references for external access
         self.texts = text_list
         self.legend_handles = handle_list
 
