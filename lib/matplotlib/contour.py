@@ -959,8 +959,23 @@ class ContourSet(ContourLabeler, mcoll.Collection):
         # so if vmin/vmax are not set yet, this would override them with
         # content from *cvalues* rather than levels like we want
         self.norm.autoscale_None(self.levels)
-        self.set_array(self.cvalues)
-        self.update_scalarmappable()
+        # Check if the user has manually set colors. If so, we should not
+        # override them with the scalar mappable colors.
+        # User has manually set colors if:
+        # - _original_facecolor is set (for filled contours)
+        # - _original_edgecolor is set and not 'none' (for contour lines)
+        # and the contour was not initialized with the colors kwarg
+        # Note: For contour lines, _original_facecolor is 'none' (string),
+        # not None, so we need to check for both conditions.
+        user_set_colors = (
+            (self._original_facecolor is not None and
+             self._original_facecolor != 'none') or
+            (self._original_edgecolor is not None and
+             self._original_edgecolor != 'none')
+        ) and self.colors is None
+        if not user_set_colors:
+            self.set_array(self.cvalues)
+            self.update_scalarmappable()
         alphas = np.broadcast_to(self.get_alpha(), len(self.cvalues))
         for label, cv, alpha in zip(self.labelTexts, self.labelCValues, alphas):
             label.set_alpha(alpha)
